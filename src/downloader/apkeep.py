@@ -1,22 +1,38 @@
 """Apkeep Downloader Class."""
 
+import subprocess
 import zipfile
 from subprocess import PIPE, Popen
 from time import perf_counter
 from typing import Any, Self
 
 from loguru import logger
+from packaging.version import InvalidVersion, Version
 
 from src.app import APP
 from src.downloader.download import Downloader
+from src.downloader.sources import APKEEP_APKPURE
 from src.exceptions import DownloadError
+
+GOOGLE_PLAY = "google-play"
+APK_PURE = "apk-pure"
+# Listing versions is one small API call; downloads themselves are not bounded by this.
+LIST_VERSIONS_TIMEOUT_S = 120
 
 
 class Apkeep(Downloader):
-    """Apkeep-based Downloader."""
+    """Apkeep-based Downloader (Google Play, or APKPure for the apkeep-apkpure source)."""
 
-    def _run_apkeep(self: Self, package_name: str, version: str = "") -> str:
-        """Run apkeep CLI to fetch APK from Google Play."""
+    @staticmethod
+    def _store(app: APP) -> str:
+        """Return the apkeep download source for this app's DL_SOURCE."""
+        return APK_PURE if getattr(app, "download_source", "") == APKEEP_APKPURE else GOOGLE_PLAY
+
+    def _run_apkeep(self: Self, package_name: str, version: str = "", store: str = GOOGLE_PLAY) -> str:
+        """Run apkeep CLI to fetch an APK from the given store and return the downloaded file name."""
+        if store == APK_PURE:
+            return self._run_apkeep_apkpure(package_name, version)
+
         email = self.config.env.str("APKEEP_EMAIL")
         token = self.config.env.str("APKEEP_TOKEN")
 
@@ -43,7 +59,7 @@ class Apkeep(Downloader):
             "-a",
             f"{package_name}@{version}" if version and version != "latest" else package_name,
             "-d",
-            "google-play",
+            GOOGLE_PLAY,
             "-e",
             email,
             "-t",
@@ -57,20 +73,7 @@ class Apkeep(Downloader):
         safe_cmd[6] = "<redacted-email>"
         safe_cmd[8] = "<redacted-token>"
         logger.debug(f"Running command: {safe_cmd}")
-
-        start = perf_counter()
-        process = Popen(cmd, stdout=PIPE)
-        output = process.stdout
-        if not output:
-            msg = "Failed to send request for patching."
-            raise DownloadError(msg)
-        for line in output:
-            logger.debug(line.decode(), flush=True, end="")
-        process.wait()
-        if process.returncode != 0:
-            msg = f"Command failed with exit code {process.returncode} for app {package_name}"
-            raise DownloadError(msg)
-        logger.info(f"Downloading completed for app {package_name} in {perf_counter() - start:.2f} seconds.")
+        self._execute(cmd, package_name)
 
         if file_path.exists():
             return file_name
@@ -85,8 +88,122 @@ class Apkeep(Downloader):
         msg = "APK file or folder not found after apkeep execution."
         raise DownloadError(msg)
 
+    def _run_apkeep_apkpure(self: Self, package_name: str, version: str) -> str:
+        """Download one exact version from APKPure; apkeep saves it as <package>@<version>.apk or .xapk."""
+        stem = f"{package_name}@{version}"
+        candidates = [f"{stem}.apk", f"{stem}.xapk"]
+        for name in candidates:
+            if self.config.temp_folder.joinpath(name).exists():
+                logger.debug(f"{name} already downloaded.")
+                return name
+
+        cmd = ["apkeep", "-a", stem, "-d", APK_PURE, self.config.temp_folder_name]
+        logger.debug(f"Running command: {cmd}")
+        self._execute(cmd, package_name)
+
+        for name in candidates:
+            if self.config.temp_folder.joinpath(name).exists():
+                return name
+        msg = f"apkeep reported success but no APK for {stem} was found."
+        raise DownloadError(msg)
+
+    @staticmethod
+    def _execute(cmd: list[str], package_name: str) -> None:
+        """Run an apkeep download command, streaming its output to the debug log."""
+        start = perf_counter()
+        process = Popen(cmd, stdout=PIPE)
+        output = process.stdout
+        if not output:
+            msg = "Failed to send request for patching."
+            raise DownloadError(msg)
+        for line in output:
+            logger.debug(line.decode(), flush=True, end="")
+        process.wait()
+        if process.returncode != 0:
+            msg = f"Command failed with exit code {process.returncode} for app {package_name}"
+            raise DownloadError(msg)
+        logger.info(f"Downloading completed for app {package_name} in {perf_counter() - start:.2f} seconds.")
+
+    @staticmethod
+    def _sort_key(version: str) -> Version:
+        """Sort key for app versions; unparsable ones sort first."""
+        try:
+            return Version(version)
+        except InvalidVersion:
+            return Version("0")
+
+    @staticmethod
+    def parse_version_list(output: str) -> list[str]:
+        """Parse `apkeep -l` output into plain versions, oldest first.
+
+        apkeep prints ``| 1.0, 1.1, 1.1-SECONDARY``. Suffixed entries are alternate builds of a version
+        that is also listed plainly, so they are dropped.
+        """
+        versions: set[str] = set()
+        for line in output.splitlines():
+            if not line.startswith("|"):
+                continue
+            for raw in line.lstrip("| ").split(","):
+                candidate = raw.strip()
+                if candidate and "-" not in candidate:
+                    versions.add(candidate)
+        return sorted(versions, key=Apkeep._sort_key)
+
+    def _apkpure_versions(self: Self, package_name: str) -> list[str]:
+        """Return the versions APKPure offers for a package, oldest first."""
+        result = subprocess.run(
+            ["apkeep", "-l", "-a", package_name, "-d", APK_PURE],
+            capture_output=True,
+            text=True,
+            timeout=LIST_VERSIONS_TIMEOUT_S,
+            check=False,
+        )
+        versions = self.parse_version_list(result.stdout)
+        if result.returncode != 0 or not versions:
+            detail = result.stderr.strip() or result.stdout.strip()
+            msg = f"Could not list APKPure versions for {package_name}: {detail}"
+            raise DownloadError(msg)
+        return versions
+
+    @staticmethod
+    def pick_version(wanted: str, available: list[str], compatible: set[str]) -> str:
+        """Choose what to download: the wanted version, else the newest compatible one APKPure has."""
+        if wanted in available:
+            return wanted
+        fallback = sorted(compatible.intersection(available), key=Apkeep._sort_key)
+        if not fallback:
+            msg = (
+                f"APKPure has neither {wanted} nor any other version the patches support "
+                f"({', '.join(sorted(compatible, key=Apkeep._sort_key)) or 'none listed'})."
+            )
+            raise DownloadError(msg)
+        return fallback[-1]
+
+    def specific_version(self: Self, app: APP, version: str) -> tuple[str, str]:
+        """Download a specific version; only the APKPure source can do this."""
+        if self._store(app) != APK_PURE:
+            msg = "apkeep with Google Play can only fetch the latest version; set <APP>_VERSION=latest."
+            raise DownloadError(msg)
+        chosen = self.pick_version(version, self._apkpure_versions(app.package_name), app.compatible_versions)
+        if chosen != version:
+            logger.warning(
+                f"APKPure does not have {app.package_name} {version}; "
+                f"using {chosen}, the newest version the patches support that it has.",
+            )
+            # The output file name and updates.json record the version actually patched.
+            app.app_version = chosen
+        file_name = self._run_apkeep(app.package_name, chosen, APK_PURE)
+        logger.info(f"Got file name as {file_name}")
+        return file_name, f"apkeep://{APK_PURE}/{app.package_name}@{chosen}"
+
     def latest_version(self: Self, app: APP, **kwargs: Any) -> tuple[str, str]:
-        """Download latest version from Google Play via Apkeep."""
+        """Download the latest version via Apkeep."""
+        if self._store(app) == APK_PURE:
+            latest = self._apkpure_versions(app.package_name)[-1]
+            app.app_version = latest
+            file_name = self._run_apkeep(app.package_name, latest, APK_PURE)
+            logger.info(f"Got file name as {file_name}")
+            return file_name, f"apkeep://{APK_PURE}/{app.package_name}@{latest}"
         file_name = self._run_apkeep(app.package_name)
         logger.info(f"Got file name as {file_name}")
-        return file_name, f"apkeep://google-play/{app.package_name}"
+        return file_name, f"apkeep://{GOOGLE_PLAY}/{app.package_name}"

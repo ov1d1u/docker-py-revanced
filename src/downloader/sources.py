@@ -13,6 +13,8 @@ not_found_icon = "https://www.svgrepo.com/download/441689/page-not-found.svg"
 # ReVanced API v5 exposes patch release metadata, and the status check resolves the bundle from that contract.
 revanced_api = "https://api.revanced.app/v5/patches"
 APKEEP = "apkeep"
+# Same apkeep CLI, but its APKPure source: no Google account needed, and older versions can be fetched.
+APKEEP_APKPURE = "apkeep-apkpure"
 apk_sources = {
     "backdrops": f"{APK_MIRROR_BASE_APK_URL}/backdrops/backdrops-wallpapers/",
     "bacon": f"{APK_MIRROR_BASE_APK_URL}/onelouder-apps/baconreader-for-reddit/",

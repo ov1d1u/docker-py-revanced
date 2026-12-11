@@ -33,6 +33,8 @@ class APP(object):
         self.app_name = app_name
         self.app_version = config.env.str(f"{app_name}_VERSION".upper(), None)
         self.experiment = False
+        # Every app version some patch lists as compatible; filled in when patches are loaded.
+        self.compatible_versions: set[str] = set()
         self.cli_dl = config.env.str(f"{app_name}_CLI_DL".upper(), config.global_cli_dl)
 
         # Support multiple patch bundles via comma-separated URLs
@@ -145,7 +147,7 @@ class APP(object):
         """
         version = self.app_version or "latest"
 
-        if self.download_source == APKEEP:
+        if self.download_source.startswith(APKEEP):
             # Use package@version format for apkeep to ensure uniqueness
             return (self.download_source, f"{self.package_name}@{version}")
 

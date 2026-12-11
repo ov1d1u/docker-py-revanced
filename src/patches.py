@@ -282,6 +282,9 @@ class Patches(object):
             versions = compatible_package["versions"]
 
             if app.package_name == package_name:
+                # Downloaders that cannot get the recommended version fall back to another compatible one.
+                if isinstance(versions, list):
+                    app.compatible_versions.update(versions)
                 patch_dict = self._create_patch_dict(patch, package_name, versions)
 
                 if not self._is_duplicate_patch(patch_dict["name"], app.app_name):
