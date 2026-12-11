@@ -15,6 +15,7 @@ from src.exceptions import DownloadError
 if TYPE_CHECKING:
     from src.app import APP
 
+GOOD = "3d7a1223019aa39d9ea0e3436ab7c0896bfb4fb679f4de5fe7c23f326c8f994a"
 LIST_OUTPUT = (
     "Versions available for com.google.android.youtube on APKPure:\n"
     "| 20.26.46, 21.23.492, 21.35.442, 21.35.447, 21.37.42, 21.37.42-SECONDARY, 21.39.522\n"
@@ -29,8 +30,10 @@ def _app(compatible: set[str]) -> "APP":
     return cast(
         "APP",
         SimpleNamespace(
+            app_name="youtube",
             package_name="com.google.android.youtube",
             download_source=APKEEP_APKPURE,
+            signing_certs=[GOOD],
             compatible_versions=compatible,
             app_version="21.35.448",
         ),
@@ -86,12 +89,15 @@ class ApkeepApkpureTests(TestCase):
             with (
                 patch("src.downloader.apkeep.subprocess.run", return_value=listed),
                 patch("src.downloader.apkeep.Popen", return_value=process) as popen,
+                patch("src.downloader.apkeep.verify_download") as verify,
             ):
                 file_name, dl = Apkeep(_config(temp_folder)).specific_version(app, "21.35.448")
 
         self.assertEqual(file_name, "com.google.android.youtube@21.23.492.xapk")
         self.assertEqual(app.app_version, "21.23.492")
         self.assertIn("apk-pure", popen.call_args.args[0])
+        self.assertIn("acknowledge_dangers=true", popen.call_args.args[0])
+        self.assertEqual(verify.call_args.args[1], {GOOD})
         self.assertEqual(dl, "apkeep://apk-pure/com.google.android.youtube@21.23.492")
 
     def test_latest_version_uses_newest_listed(self: Self) -> None:
@@ -104,8 +110,31 @@ class ApkeepApkpureTests(TestCase):
             with (
                 patch("src.downloader.apkeep.subprocess.run", return_value=listed),
                 patch("src.downloader.apkeep.Popen", return_value=process),
+                patch("src.downloader.apkeep.verify_download"),
             ):
                 file_name, _ = Apkeep(_config(temp_folder)).latest_version(app)
 
         self.assertEqual(file_name, "com.google.android.youtube@21.39.522.apk")
         self.assertEqual(app.app_version, "21.39.522")
+
+    def test_download_refused_without_signing_certs(self: Self) -> None:
+        """Without <APP>_SIGNING_CERTS nothing is downloaded from APKPure."""
+        with TemporaryDirectory() as tmp_dir:
+            app = _app(set())
+            app.signing_certs = []
+            with patch("src.downloader.apkeep.Popen") as popen, self.assertRaises(DownloadError):
+                Apkeep(_config(Path(tmp_dir)))._run_apkeep_apkpure(app, "21.23.492")  # noqa: SLF001
+        popen.assert_not_called()
+
+    def test_failed_verification_deletes_download(self: Self) -> None:
+        """A download that fails the signature check is removed so it is never reused."""
+        with TemporaryDirectory() as tmp_dir:
+            temp_folder = Path(tmp_dir)
+            target = temp_folder / "com.google.android.youtube@21.23.492.apk"
+            with (
+                patch("src.downloader.apkeep.Popen", return_value=_Process(target)),
+                patch("src.downloader.apkeep.verify_download", side_effect=DownloadError("bad")),
+                self.assertRaises(DownloadError),
+            ):
+                Apkeep(_config(temp_folder))._run_apkeep_apkpure(_app(set()), "21.23.492")  # noqa: SLF001
+            self.assertFalse(target.exists())

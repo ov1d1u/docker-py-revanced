@@ -11,6 +11,7 @@ from packaging.version import InvalidVersion, Version
 
 from src.app import APP
 from src.downloader.download import Downloader
+from src.downloader.signature import normalize_digest, verify_download
 from src.downloader.sources import APKEEP_APKPURE
 from src.exceptions import DownloadError
 
@@ -28,11 +29,8 @@ class Apkeep(Downloader):
         """Return the apkeep download source for this app's DL_SOURCE."""
         return APK_PURE if getattr(app, "download_source", "") == APKEEP_APKPURE else GOOGLE_PLAY
 
-    def _run_apkeep(self: Self, package_name: str, version: str = "", store: str = GOOGLE_PLAY) -> str:
-        """Run apkeep CLI to fetch an APK from the given store and return the downloaded file name."""
-        if store == APK_PURE:
-            return self._run_apkeep_apkpure(package_name, version)
-
+    def _run_apkeep(self: Self, package_name: str) -> str:
+        """Run apkeep CLI to fetch the latest APK from Google Play and return the downloaded file name."""
         email = self.config.env.str("APKEEP_EMAIL")
         token = self.config.env.str("APKEEP_TOKEN")
 
@@ -57,7 +55,7 @@ class Apkeep(Downloader):
         cmd = [
             "apkeep",
             "-a",
-            f"{package_name}@{version}" if version and version != "latest" else package_name,
+            package_name,
             "-d",
             GOOGLE_PLAY,
             "-e",
@@ -88,24 +86,44 @@ class Apkeep(Downloader):
         msg = "APK file or folder not found after apkeep execution."
         raise DownloadError(msg)
 
-    def _run_apkeep_apkpure(self: Self, package_name: str, version: str) -> str:
-        """Download one exact version from APKPure; apkeep saves it as <package>@<version>.apk or .xapk."""
+    def _run_apkeep_apkpure(self: Self, app: APP, version: str) -> str:
+        """Download one exact version from APKPure and verify its signature.
+
+        apkeep saves it as <package>@<version>.apk or .xapk. APKPure has been caught serving
+        modified apps, so the download is only used if every APK in it passes apksigner and is
+        signed by one of <APP>_SIGNING_CERTS; otherwise it is deleted and the build fails.
+        """
+        allowed = {normalize_digest(d) for d in getattr(app, "signing_certs", []) if d.strip()}
+        if not allowed:
+            msg = (
+                f"{app.app_name.upper()}_SIGNING_CERTS is not set. APKPure downloads are only used "
+                "when their signing certificate (SHA-256) matches one listed there."
+            )
+            raise DownloadError(msg)
+
+        package_name = app.package_name
         stem = f"{package_name}@{version}"
         candidates = [f"{stem}.apk", f"{stem}.xapk"]
-        for name in candidates:
-            if self.config.temp_folder.joinpath(name).exists():
-                logger.debug(f"{name} already downloaded.")
-                return name
+        file_name = next((n for n in candidates if self.config.temp_folder.joinpath(n).exists()), "")
+        if file_name:
+            logger.debug(f"{file_name} already downloaded.")
+        else:
+            # apkeep refuses APKPure without this; the signature check below is what makes it acceptable.
+            cmd = ["apkeep", "-a", stem, "-d", APK_PURE, "-o", "acknowledge_dangers=true", self.config.temp_folder_name]
+            logger.debug(f"Running command: {cmd}")
+            self._execute(cmd, package_name)
+            file_name = next((n for n in candidates if self.config.temp_folder.joinpath(n).exists()), "")
+            if not file_name:
+                msg = f"apkeep reported success but no APK for {stem} was found."
+                raise DownloadError(msg)
 
-        cmd = ["apkeep", "-a", stem, "-d", APK_PURE, self.config.temp_folder_name]
-        logger.debug(f"Running command: {cmd}")
-        self._execute(cmd, package_name)
-
-        for name in candidates:
-            if self.config.temp_folder.joinpath(name).exists():
-                return name
-        msg = f"apkeep reported success but no APK for {stem} was found."
-        raise DownloadError(msg)
+        path = self.config.temp_folder.joinpath(file_name)
+        try:
+            verify_download(path, allowed)
+        except Exception:
+            path.unlink(missing_ok=True)
+            raise
+        return file_name
 
     @staticmethod
     def _execute(cmd: list[str], package_name: str) -> None:
@@ -192,7 +210,7 @@ class Apkeep(Downloader):
             )
             # The output file name and updates.json record the version actually patched.
             app.app_version = chosen
-        file_name = self._run_apkeep(app.package_name, chosen, APK_PURE)
+        file_name = self._run_apkeep_apkpure(app, chosen)
         logger.info(f"Got file name as {file_name}")
         return file_name, f"apkeep://{APK_PURE}/{app.package_name}@{chosen}"
 
@@ -201,7 +219,7 @@ class Apkeep(Downloader):
         if self._store(app) == APK_PURE:
             latest = self._apkpure_versions(app.package_name)[-1]
             app.app_version = latest
-            file_name = self._run_apkeep(app.package_name, latest, APK_PURE)
+            file_name = self._run_apkeep_apkpure(app, latest)
             logger.info(f"Got file name as {file_name}")
             return file_name, f"apkeep://{APK_PURE}/{app.package_name}@{latest}"
         file_name = self._run_apkeep(app.package_name)

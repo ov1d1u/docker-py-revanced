@@ -54,6 +54,9 @@ class APP(object):
         self.download_file_name = ""
         self.download_dl = config.env.str(f"{app_name}_DL".upper(), "")
         self.download_source = config.env.str(f"{app_name}_DL_SOURCE".upper(), "")
+        # SHA-256 fingerprints of the developer's signing certificates; downloads from untrusted
+        # mirrors (apkeep-apkpure) are rejected unless every signer is one of these.
+        self.signing_certs: list[str] = config.env.list(f"{app_name}_SIGNING_CERTS".upper(), [])
         self.package_name = package_name
         self.old_key = config.env.bool(f"{app_name}_OLD_KEY".upper(), config.global_old_key)
         self.patches: list[dict[Any, Any]] = []
